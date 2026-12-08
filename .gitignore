@@ -3,3 +3,4 @@
 __pycache__/
 *.py[cod]
 Session4/Model/EMBEDDINGS/output/all_embeddings.pt
+Session4/Model/TOKENIZATION/output/tokenized_data.jsonl
