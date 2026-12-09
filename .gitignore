@@ -4,3 +4,6 @@ __pycache__/
 *.py[cod]
 Session4/Model/EMBEDDINGS/output/all_embeddings.pt
 Session4/Model/TOKENIZATION/output/tokenized_data.jsonl
+
+Session4/Model/ENCODER_ONLY/checkpoints/
+Session4/Model/TOKENIZATION/output/validation_tokenized_data.jsonl
