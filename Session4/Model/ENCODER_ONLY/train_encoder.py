@@ -1,16 +1,15 @@
-
 import json
 import random
 from pathlib import Path
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from tokenizers import Tokenizer
 
-from MODEL.ENCODER_ONLY.encoder_model import EncoderOnlyTransformer
-from MODEL.ENCODER_ONLY.mlm_head import MLMHead
-from MODEL.ENCODER_ONLY.mlm_dataset import MLMDataset, MLMCollator
+from Model.ENCODER_ONLY.encoder_model import EncoderOnlyTransformer
+from Model.ENCODER_ONLY.mlm_head import MLMHead
+from Model.ENCODER_ONLY.mlm_dataset import MLMDataset, MLMCollator
 
 
 # --------------------------------------------------
@@ -20,26 +19,26 @@ from MODEL.ENCODER_ONLY.mlm_dataset import MLMDataset, MLMCollator
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 
 TOKENIZER_FILE = (
-    PROJECT_DIR / "MODEL" / "TOKENIZATION" /
+    PROJECT_DIR / "Model" / "TOKENIZATION" /
     "output" / "bpe_tokenizer.json"
 )
 
 TRAIN_FILE = (
-    PROJECT_DIR / "MODEL" / "TOKENIZATION" /
+    PROJECT_DIR / "Model" / "TOKENIZATION" /
     "output" / "tokenized_data.jsonl"
 )
 
 VALIDATION_RAW_FILE = (
-    PROJECT_DIR / "MODEL" / "DATA" / "validation.jsonl"
+    PROJECT_DIR / "Model" / "Data" / "validation.jsonl"
 )
 
 VALIDATION_TOKENIZED_FILE = (
-    PROJECT_DIR / "MODEL" / "TOKENIZATION" /
+    PROJECT_DIR / "Model" / "TOKENIZATION" /
     "output" / "validation_tokenized_data.jsonl"
 )
 
 CHECKPOINT_DIR = (
-    PROJECT_DIR / "MODEL" / "ENCODER_ONLY" / "checkpoints"
+    PROJECT_DIR / "Model" / "ENCODER_ONLY" / "checkpoints"
 )
 
 CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
@@ -50,6 +49,9 @@ CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 # --------------------------------------------------
 
 MAX_SEQ_LEN = 1179
+
+MAX_TRAIN_STORIES = 1000
+MAX_VALIDATION_STORIES = 100
 
 BATCH_SIZE = 2
 EPOCHS = 1
@@ -62,6 +64,9 @@ NUM_LAYERS = 2
 DROPOUT_RATE = 0.1
 
 MASK_PROBABILITY = 0.15
+
+random.seed(42)
+torch.manual_seed(42)
 
 
 # --------------------------------------------------
@@ -152,6 +157,32 @@ validation_dataset = MLMDataset(
     mask_probability=MASK_PROBABILITY
 )
 
+# Select a smaller dataset for faster CPU training
+
+train_indices = random.sample(
+    range(len(train_dataset)),
+    min(MAX_TRAIN_STORIES, len(train_dataset))
+)
+
+validation_indices = list(
+    range(
+        min(
+            MAX_VALIDATION_STORIES,
+            len(validation_dataset)
+        )
+    )
+)
+
+train_dataset = Subset(
+    train_dataset,
+    train_indices
+)
+
+validation_dataset = Subset(
+    validation_dataset,
+    validation_indices
+)
+
 print("Training Stories:", len(train_dataset))
 print("Validation Stories:", len(validation_dataset))
 
@@ -227,6 +258,7 @@ def validate():
     mlm_head.eval()
 
     random.seed(42)
+    torch.manual_seed(42)
 
     total_loss = 0.0
     total_masked_tokens = 0
@@ -256,112 +288,163 @@ def validate():
             total_loss += loss.item()
             total_masked_tokens += masked_count
 
-    return total_loss / max(total_masked_tokens, 1)
+    if total_masked_tokens == 0:
+        raise RuntimeError("No masked tokens found in validation data.")
+
+    return total_loss / total_masked_tokens
 
 
 # --------------------------------------------------
-# 11. TRAINING LOOP
+# 11. CHECKPOINT SAVING FUNCTION
+# --------------------------------------------------
+
+def save_checkpoint(filename, epoch, validation_loss):
+
+    checkpoint_path = CHECKPOINT_DIR / filename
+
+    torch.save(
+        {
+            "epoch": epoch,
+            "encoder_state_dict": encoder.state_dict(),
+            "mlm_head_state_dict": mlm_head.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "validation_loss": validation_loss,
+            "config": {
+                "vocab_size": vocab_size,
+                "max_seq_len": MAX_SEQ_LEN,
+                "d_model": D_MODEL,
+                "num_heads": NUM_HEADS,
+                "d_ff": D_FF,
+                "num_layers": NUM_LAYERS,
+                "dropout_rate": DROPOUT_RATE,
+                "max_validation_stories": MAX_VALIDATION_STORIES
+            }
+        },
+        checkpoint_path
+    )
+
+    print("Checkpoint saved:", checkpoint_path)
+
+
+# --------------------------------------------------
+# 12. TRAINING LOOP
 # --------------------------------------------------
 
 best_validation_loss = float("inf")
 
-for epoch in range(EPOCHS):
+try:
 
-    encoder.train()
-    mlm_head.train()
+    for epoch in range(EPOCHS):
 
-    total_loss = 0.0
-    total_masked_tokens = 0
+        encoder.train()
+        mlm_head.train()
 
-    print(f"\nStarting Epoch {epoch + 1}/{EPOCHS}")
+        total_loss = 0.0
+        total_masked_tokens = 0
 
-    for step, batch in enumerate(train_loader):
+        print(f"\nStarting Epoch {epoch + 1}/{EPOCHS}")
 
-        input_ids = batch["input_ids"].to(device)
-        labels = batch["labels"].to(device)
-        attention_mask = batch["attention_mask"].to(device)
+        for step, batch in enumerate(train_loader):
 
-        optimizer.zero_grad()
+            input_ids = batch["input_ids"].to(device)
+            labels = batch["labels"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
 
-        # Encoder forward pass
-        encoder_output, _ = encoder(
-            input_ids,
-            attention_mask
-        )
+            optimizer.zero_grad()
 
-        # MLM Head forward pass
-        logits = mlm_head(encoder_output)
+            # Encoder forward pass
 
-        # Calculate loss only at masked positions
-        loss = criterion(
-            logits.reshape(-1, vocab_size),
-            labels.reshape(-1)
-        )
-
-        masked_count = (labels != -100).sum().item()
-
-        if masked_count == 0:
-            continue
-
-        normalized_loss = loss / masked_count
-
-        # Backpropagation
-        normalized_loss.backward()
-
-        # Update model parameters
-        optimizer.step()
-
-        total_loss += loss.item()
-        total_masked_tokens += masked_count
-
-        if (step + 1) % 100 == 0:
-
-            print(
-                f"Epoch {epoch + 1} | "
-                f"Step {step + 1}/{len(train_loader)} | "
-                f"Loss: {normalized_loss.item():.4f}"
+            encoder_output, _ = encoder(
+                input_ids,
+                attention_mask
             )
 
-    train_loss = (
-        total_loss / max(total_masked_tokens, 1)
+            # MLM Head forward pass
+
+            logits = mlm_head(encoder_output)
+
+            # Calculate loss only at masked positions
+
+            loss = criterion(
+                logits.reshape(-1, vocab_size),
+                labels.reshape(-1)
+            )
+
+            masked_count = (labels != -100).sum().item()
+
+            if masked_count == 0:
+                continue
+
+            normalized_loss = loss / masked_count
+
+            # Backpropagation
+
+            normalized_loss.backward()
+
+            # Update model parameters
+
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_masked_tokens += masked_count
+
+            # Display progress every 10 steps
+
+            if (step + 1) % 10 == 0:
+
+                print(
+                    f"Epoch {epoch + 1} | "
+                    f"Step {step + 1}/{len(train_loader)} | "
+                    f"Loss: {normalized_loss.item():.4f}"
+                )
+
+            # Save backup checkpoint every 100 steps
+
+            if (step + 1) % 100 == 0:
+
+                save_checkpoint(
+                    "latest_encoder_mlm.pt",
+                    epoch + 1,
+                    None
+                )
+
+        train_loss = (
+            total_loss / max(total_masked_tokens, 1)
+        )
+
+        print("\nRunning validation...")
+
+        validation_loss = validate()
+
+        print(f"\nEpoch {epoch + 1} Results")
+        print(f"Training Loss: {train_loss:.4f}")
+        print(f"Validation Loss: {validation_loss:.4f}")
+
+        # Save best checkpoint
+
+        if validation_loss < best_validation_loss:
+
+            best_validation_loss = validation_loss
+
+            save_checkpoint(
+                "best_encoder_mlm.pt",
+                epoch + 1,
+                validation_loss
+            )
+
+except KeyboardInterrupt:
+
+    print("\nTraining interrupted.")
+
+    save_checkpoint(
+        "interrupted_encoder_mlm.pt",
+        epoch + 1,
+        None
     )
 
-    validation_loss = validate()
+    print("Partial model weights have been saved.")
 
-    print(f"\nEpoch {epoch + 1} Results")
-    print(f"Training Loss: {train_loss:.4f}")
-    print(f"Validation Loss: {validation_loss:.4f}")
-
-    # Save best checkpoint
-    if validation_loss < best_validation_loss:
-
-        best_validation_loss = validation_loss
-
-        checkpoint_path = (
-            CHECKPOINT_DIR / "best_encoder_mlm.pt"
-        )
-
-        torch.save(
-            {
-                "epoch": epoch + 1,
-                "encoder_state_dict": encoder.state_dict(),
-                "mlm_head_state_dict": mlm_head.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "validation_loss": validation_loss,
-                "config": {
-                    "vocab_size": vocab_size,
-                    "max_seq_len": MAX_SEQ_LEN,
-                    "d_model": D_MODEL,
-                    "num_heads": NUM_HEADS,
-                    "d_ff": D_FF,
-                    "num_layers": NUM_LAYERS,
-                    "dropout_rate": DROPOUT_RATE
-                }
-            },
-            checkpoint_path
-        )
-
-        print("Best checkpoint saved:", checkpoint_path)
+    raise SystemExit(0)
 
 
 print("\nEncoder MLM Training Completed!")

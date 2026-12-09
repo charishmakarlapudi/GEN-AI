@@ -2,9 +2,9 @@ import torch
 import torch.nn as nn
 from pathlib import Path
 
-from multi_head_attention import MultiHeadSelfAttention
-from feed_forward import FeedForward
-from add_norm import AddNorm
+from Model.COMPONENTS.multi_head_attention import MultiHeadSelfAttention
+from Model.COMPONENTS.feed_forward import FeedForward
+from Model.COMPONENTS.add_norm import AddNorm
 
 
 # --------------------------------------------------
